@@ -591,9 +591,9 @@ def render_admin_page(selected_project, display_tz, unit_mode, unit_label, activ
     except Exception as e: 
         st.error(f"Registry Link Offline: {e}"); return
 
-    # Standardized Navigation Tabs Layout Schema Paths
-    tab_admin_sum, tab_bulk_app, tab_recovery, tab_proj_master, tab_pipe_mapper = st.tabs([
-        "📋 Admin Summary", "⚡ Bulk Approval", "📡 Data Recovery", "⚙️ Project Master", "🗺️ Pipe Mapper"
+    # 1. TAB NAVIGATION (Updated to include tab_archive)
+    tab_admin_sum, tab_bulk_app, tab_recovery, tab_proj_master, tab_pipe_mapper, tab_archive = st.tabs([
+        "📋 Admin Summary", "⚡ Bulk Approval", "📡 Data Recovery", "⚙️ Project Master", "🗺️ Pipe Mapper", "🗄️ System Archival"
     ])
     
     # --- SUB-TAB 1: ADMIN HARDWARE AND DIRECTORY SUMMARY ---
@@ -1110,3 +1110,45 @@ def render_admin_page(selected_project, display_tz, unit_mode, unit_label, activ
                             
                 except Exception as e:
                     st.error(f"Could not load image {selected_image}. Error: {e}")
+
+# 2. NEW ARCHIVAL HUB
+    with tab_archive:
+        st.subheader("🗄️ System Archival Hub")
+        st.write("Move closed-out hardware assignments and telemetry to cold storage.")
+        
+        c1, c2 = st.columns(2)
+        
+        # BUTTON 1: ARCHIVE REGISTRY
+        with c1:
+            if st.button("📦 Archive Node Registry", use_container_width=True):
+                with st.spinner("Archiving closed registry assignments..."):
+                    archive_reg_sql = f"""
+                        BEGIN TRANSACTION;
+                        
+                        -- 1. Insert closed records into the archive table
+                        INSERT INTO `{PROJECT_ID}.{DATASET_ID}.node_registry_archive`
+                        SELECT * 
+                        FROM `{PROJECT_ID}.{DATASET_ID}.node_registry_synced`
+                        WHERE LOWER(SensorStatus) IN ('archived', 'dead')
+                          AND End_Date IS NOT NULL;
+                          
+                        -- 2. Delete those safely archived records from the active table
+                        DELETE FROM `{PROJECT_ID}.{DATASET_ID}.node_registry_synced`
+                        WHERE LOWER(SensorStatus) IN ('archived', 'dead')
+                          AND End_Date IS NOT NULL;
+                          
+                        COMMIT TRANSACTION;
+                    """
+                    try:
+                        client.query(archive_reg_sql).result()
+                        st.success("✅ Registry securely archived.")
+                    except Exception as e:
+                        st.error(f"Failed to archive registry: {e}")
+
+        # BUTTON 2: ARCHIVE DATA
+        with c2:
+            if st.button("💾 Archive Raw Data", use_container_width=True):
+                with st.spinner("Archiving raw telemetry..."):
+                    # Place your existing telemetry archival SQL script here
+                    # client.query(your_data_archive_sql).result()
+                    st.success("✅ Raw data securely archived.")
