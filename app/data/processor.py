@@ -192,3 +192,84 @@ def get_sensor_performance_data(project_id="All Projects"):
     except Exception as e:
         st.error(f"Failed to fetch performance data: {e}")
         return pd.DataFrame()
+
+def get_full_project_closeout_data(project_id, include_masked=False, include_baddata=False):
+    """
+    Pulls the ENTIRE historical dataset for a project (no lookback day limit)
+    for final closeout archiving and multi-tab Excel reporting.
+    """
+    client = get_bq_client()
+    if client is None:
+        return pd.DataFrame()
+
+    root_job_id = str(project_id).split('-')[0].strip()
+
+    phase_sql = ""
+    import re
+    phase_match = re.search(r'(?i)Phase\s*(\d+)', str(project_id))
+    if phase_match:
+        target_phase = phase_match.group(1)
+        phase_sql = f"AND TRIM(CAST(Phase AS STRING)) = '{target_phase}'"
+
+    exclusions = ["'FALSE'"]
+    if not include_masked:
+        exclusions.append("'MASKED'")
+    if not include_baddata:
+        exclusions.append("'BADDATA'")
+    exclusion_str = ", ".join(exclusions)
+
+    query = f"""
+        WITH ProjectAssignments AS (
+            SELECT 
+                NodeNum, 
+                TRIM(CAST(Location AS STRING)) as Reg_Location, 
+                TRIM(CAST(Bank AS STRING)) as Reg_Bank, 
+                Depth as Reg_Depth, 
+                Phase as Reg_Phase, 
+                System as Reg_System,
+                COALESCE(
+                    SAFE_CAST(Start_Date AS TIMESTAMP),
+                    SAFE.PARSE_TIMESTAMP('%m/%d/%Y %H:%M:%S', CAST(Start_Date AS STRING)),
+                    SAFE.PARSE_TIMESTAMP('%m/%d/%Y', CAST(Start_Date AS STRING)),
+                    SAFE.PARSE_TIMESTAMP('%Y-%m-%d', CAST(Start_Date AS STRING)),
+                    TIMESTAMP('2000-01-01')
+                ) as active_start,
+                COALESCE(
+                    SAFE_CAST(End_Date AS TIMESTAMP),
+                    SAFE.PARSE_TIMESTAMP('%m/%d/%Y %H:%M:%S', CAST(End_Date AS STRING)),
+                    SAFE.PARSE_TIMESTAMP('%m/%d/%Y', CAST(End_Date AS STRING)),
+                    SAFE.PARSE_TIMESTAMP('%Y-%m-%d', CAST(End_Date AS STRING)),
+                    TIMESTAMP('2099-12-31')
+                ) as active_end
+            FROM `{config.NODE_REGISTRY_TABLE}`
+            WHERE TRIM(SPLIT(CAST(Project AS STRING), '-')[OFFSET(0)]) = @root_job_id
+              {phase_sql}
+        )
+        SELECT 
+            m.Project as Raw_Project_Name,
+            m.NodeNum,
+            m.temperature,
+            m.timestamp,
+            COALESCE(NULLIF(v.Reg_Location, ''), m.Location, 'Unassigned') as Location,
+            COALESCE(NULLIF(v.Reg_Bank, ''), m.Bank, '—') as Bank,
+            COALESCE(v.Reg_Depth, m.Depth) as Depth,
+            COALESCE(NULLIF(CAST(v.Reg_Phase AS STRING), ''), m.Phase) as Phase,
+            COALESCE(NULLIF(v.Reg_System, ''), m.System) as System,
+            m.approval_status
+        FROM `{config.MASTER_VIEW}` m
+        INNER JOIN ProjectAssignments v 
+          ON UPPER(TRIM(CAST(m.NodeNum AS STRING))) = UPPER(TRIM(CAST(v.NodeNum AS STRING)))
+          AND m.timestamp >= v.active_start
+          AND m.timestamp <= v.active_end
+        WHERE (m.temperature >= -30.0 AND m.temperature <= 120.0)
+          AND m.Project LIKE CONCAT(@root_job_id, '%')
+          AND UPPER(CAST(m.Project AS STRING)) NOT LIKE '%OFFICE%'
+          AND UPPER(CAST(m.Location AS STRING)) NOT LIKE '%OFFICE%'
+          AND UPPER(COALESCE(CAST(m.approval_status AS STRING), 'TRUE')) NOT IN ({exclusion_str})
+        ORDER BY m.timestamp ASC
+    """
+
+    job_config = bigquery.QueryJobConfig(
+        query_parameters=[bigquery.ScalarQueryParameter("root_job_id", "STRING", root_job_id)]
+    )
+    return client.query(query, job_config=job_config).to_dataframe()
