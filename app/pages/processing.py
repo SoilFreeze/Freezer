@@ -185,3 +185,340 @@ def build_project_closeout_excel(df, display_tz="UTC", unit_mode="Fahrenheit", r
                 values='temperature',
                 aggfunc='mean' if resample_hourly else 'first'
             ).reindex(columns=ordered_cols).round(1).reset_index()
+
+            ts_col_name = f"Timestamp ({display_tz})"
+            wide_df.rename(columns={'timestamp': ts_col_name}, inplace=True)
+            wide_df[ts_col_name] = wide_df[ts_col_name].dt.strftime('%Y-%m-%d %H:%M:%S')
+
+            sheet_title = sanitize_sheet_name(tab_name, used_sheet_names)
+            wide_df.to_excel(writer, sheet_name=sheet_title, index=False)
+
+        # STYLING PASS
+        header_fill = PatternFill(start_color="1F4E78", end_color="1F4E78", fill_type="solid")
+        header_font = Font(color="FFFFFF", bold=True)
+
+        for sheetname, ws in writer.sheets.items():
+            ws.freeze_panes = "B2" if sheetname != summary_sheet else "A2"
+            for col_idx, col in enumerate(ws.columns, 1):
+                cell = ws.cell(row=1, column=col_idx)
+                cell.fill = header_fill
+                cell.font = header_font
+                cell.alignment = Alignment(horizontal="center", vertical="center")
+
+                max_len = max((len(str(c.value or "")) for c in col[:200]), default=10)
+                ws.column_dimensions[get_column_letter(col_idx)].width = max(max_len + 4, 14)
+
+    output.seek(0)
+    return output.getvalue()
+
+
+# =============================================================================
+# PAGE: DATA PROCESSING
+# =============================================================================
+
+def render_data_processing_page(selected_project):
+    """
+    Page Name: Data Processing
+    Handles manual file ingestion, full-project multi-tab Excel exports,
+    and Theoretical Reference Curve Library.
+    """
+    st.header("⚙️ Data Processing & Reference Engine")
+    
+    client = get_bq_client()
+    if client is None:
+        st.error("Database connection unavailable.")
+        return
+        
+    tab_upload, tab_export, tab_ref_library = st.tabs([
+        "📄 Upload Telemetry", 
+        "📥 Export Report",
+        "📈 Ref Curve Library"
+    ])
+    
+    # --- TAB 1: UPLOAD LOGIC ---
+    with tab_upload:
+        st.subheader("📄 Manual File Ingestion")
+        st.info("Supports: Lord SensorConnect (Wide), Lord SensorCloud (Long), and Native SensorPush formats.")
+        
+        lookback_options = {"All Time": None, "Last 3 Days": 3, "Last 7 Days": 7, "Last 14 Days": 14, "Last 30 Days": 30}
+        selected_lookback = st.selectbox("Data Lookback Window", list(lookback_options.keys()), index=0)
+        lookback_days = lookback_options[selected_lookback]
+
+        u_files = st.file_uploader(
+            "Select CSV or Excel files", 
+            type=['csv', 'xlsx', 'zip'], 
+            key="manual_upload_main", 
+            accept_multiple_files=True
+        ) 
+    
+        if u_files:
+            all_processed_dfs = []
+            target_table = None
+    
+            for f in u_files:
+                try:
+                    df_raw = None
+                    f_identifier = f.name
+                    is_sensorconnect = False
+                    skip_rows = 0
+
+                    if f.name.endswith('.zip'):
+                        with zipfile.ZipFile(f, 'r') as z:
+                            csv_name = [name for name in z.namelist() if name.endswith('.csv')][0]
+                            with z.open(csv_name) as zf:
+                                df_raw = pd.read_csv(zf, encoding='utf-8', dtype=str)
+                                f_identifier = csv_name
+                    elif f.name.endswith('.csv'):
+                        f.seek(0)
+                        for i, line in enumerate(f):
+                            if b"DATA_START" in line:
+                                is_sensorconnect, skip_rows = True, i + 1
+                                break
+                        f.seek(0)
+                        df_raw = pd.read_csv(f, encoding='latin1', skiprows=skip_rows, dtype=str)
+                    else:
+                        df_raw = pd.read_excel(f, dtype=str)
+
+                    if df_raw is not None and not df_raw.empty:
+                        df_processed = pd.DataFrame()
+                        actual_headers = list(df_raw.columns)
+                        clean_headers = [str(h).strip().lower() for h in actual_headers]
+                        
+                        if is_sensorconnect:
+                            time_col = [h for h in actual_headers if 'time' in h.lower()][0]
+                            value_vars = [h for h in actual_headers if h != time_col]
+                            df_melted = df_raw.melt(id_vars=[time_col], value_vars=value_vars, var_name='NodeNum', value_name='temperature')
+                            df_processed['timestamp'] = pd.to_datetime(df_melted[time_col], errors='coerce', utc=True)
+                            df_processed['NodeNum'] = df_melted['NodeNum'].str.strip().str.replace(':', '-')
+                            df_processed['temperature'] = pd.to_numeric(df_melted['temperature'], errors='coerce')
+                            target_table = "raw_lord"
+                        
+                        elif any(k in clean_headers for k in ['channel', 'node']) and any('time' in h for h in clean_headers):
+                            time_h = actual_headers[next(i for i, h in enumerate(clean_headers) if 'time' in h)]
+                            node_h = actual_headers[next(i for i, h in enumerate(clean_headers) if 'channel' in h or 'node' in h)]
+                            temp_h = [h for h in actual_headers if 'temp' in h.lower()][0]
+                            df_processed['timestamp'] = pd.to_datetime(df_raw[time_h], errors='coerce', utc=True)
+                            df_processed['NodeNum'] = df_raw[node_h].str.strip().str.replace(':', '-')
+                            df_processed['temperature'] = pd.to_numeric(df_raw[temp_h], errors='coerce')
+                            target_table = "raw_lord"
+                            
+                        else:
+                            t_match = next((h for h in actual_headers if 'timestamp' in h.lower() or 'time' in h.lower()), None)
+                            v_match = next((h for h in actual_headers if 'temp' in h.lower() or 'probe' in h.lower()), None)
+                            if t_match and v_match:
+                                df_processed['timestamp'] = pd.to_datetime(df_raw[t_match], errors='coerce', utc=True)
+                                df_processed['temperature'] = pd.to_numeric(df_raw[v_match], errors='coerce')
+                                
+                                raw_filename = f_identifier.split('/')[-1].replace('.csv', '').strip()
+                                clean_node_num = raw_filename.split('-starts-')[0].strip() if '-starts-' in raw_filename else raw_filename
+                                    
+                                df_processed['NodeNum'] = clean_node_num
+                                target_table = "raw_sensorpush"
+                        
+                        if not df_processed.empty:
+                            df_processed = df_processed.dropna(subset=['timestamp', 'temperature'])
+                            
+                            if lookback_days is not None:
+                                cutoff_date = pd.Timestamp.now(tz='UTC') - pd.Timedelta(days=lookback_days)
+                                df_processed = df_processed[df_processed['timestamp'] >= cutoff_date]
+
+                            if not df_processed.empty:
+                                all_processed_dfs.append(df_processed)
+                                display_name = df_processed['NodeNum'].iloc[0] if 'NodeNum' in df_processed.columns else f_identifier
+                                st.write(f"✅ {display_name}: {len(df_processed)} records in target window.")
+                            else:
+                                st.warning(f"⚠️ {f_identifier}: No records found within the last {lookback_days} days.")
+                
+                except Exception as e:
+                    st.error(f"❌ Error processing {f.name}: {e}")
+
+            if all_processed_dfs and target_table:
+                combined_df = pd.concat(all_processed_dfs, ignore_index=True)
+                combined_df['temperature'] = combined_df['temperature'].round(1)
+                
+                if st.button(f"🚀 Commit {len(combined_df)} records to {target_table}"):
+                    with st.spinner("Writing to BigQuery..."):
+                        table_id = f"{PROJECT_ID}.{DATASET_ID}.{target_table}"
+                        job_config = bigquery.LoadJobConfig(
+                            schema=[
+                                bigquery.SchemaField("timestamp", "TIMESTAMP"),
+                                bigquery.SchemaField("NodeNum", "STRING"),
+                                bigquery.SchemaField("temperature", "FLOAT"), 
+                            ],
+                            write_disposition="WRITE_APPEND"
+                        )
+                        client.load_table_from_dataframe(combined_df[['timestamp', 'NodeNum', 'temperature']], table_id, job_config=job_config).result()
+                        st.success("Batch Upload Complete!")
+                        st.cache_data.clear()
+                        
+    # --- TAB 2: FULL PROJECT EXCEL EXPORT ---
+    with tab_export:
+        st.subheader("📥 Project Closeout Data Export")
+        if not selected_project or selected_project == "All Projects":
+            st.warning("⚠️ Select a specific project in the sidebar (check 'Show Archived Projects' if the job is closed).")
+        else:
+            unit_mode = st.session_state.get("unit_mode", "Fahrenheit")
+            display_tz = st.session_state.get("display_tz", "UTC")
+
+            c1, c2 = st.columns(2)
+            resample_hourly = c1.checkbox(
+                "Resample to Hourly Averages", 
+                value=True, 
+                help="Recommended for completed multi-month projects to keep file sizes fast and clean."
+            )
+            include_masked = c2.checkbox("Include Masked Data", value=False)
+
+            # Clear old file buffer if user switches projects
+            if st.session_state.get('ready_excel_project') != selected_project:
+                st.session_state.pop('ready_excel_bytes', None)
+                st.session_state.pop('ready_excel_name', None)
+
+            if st.button("📥 Export Full Project Data to Excel", type="primary", use_container_width=True):
+                with st.spinner(f"Pulling all-time data for {selected_project} and building Excel tabs..."):
+                    full_df = fetch_full_project_data(
+                        client=client,
+                        project_id=selected_project, 
+                        include_masked=include_masked
+                    )
+
+                    if full_df.empty:
+                        st.warning("No telemetry records found for this project.")
+                    else:
+                        excel_bytes = build_project_closeout_excel(
+                            df=full_df,
+                            display_tz=display_tz,
+                            unit_mode=unit_mode,
+                            resample_hourly=resample_hourly
+                        )
+                        
+                        safe_proj_name = re.sub(r'[^A-Za-z0-9_-]+', '_', selected_project)
+                        st.session_state['ready_excel_bytes'] = excel_bytes
+                        st.session_state['ready_excel_name'] = f"{safe_proj_name}_Full_Data_{datetime.now().strftime('%Y%m%d')}.xlsx"
+                        st.session_state['ready_excel_project'] = selected_project
+                        
+                        valid_locs = full_df[~full_df['Location'].astype(str).str.upper().isin(['UNASSIGNED', 'NAN', 'NONE', ''])]['Location'].nunique()
+                        st.success(f"✅ Excel file ready! Generated {valid_locs} tabs from {len(full_df):,} records.")
+
+            if 'ready_excel_bytes' in st.session_state:
+                st.download_button(
+                    label=f"💾 Download {st.session_state['ready_excel_name']}",
+                    data=st.session_state['ready_excel_bytes'],
+                    file_name=st.session_state['ready_excel_name'],
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    use_container_width=True
+                )
+
+    # --- TAB 3: REFERENCE CURVE LIBRARY ---
+    with tab_ref_library:
+        st.subheader("📚 Theoretical Curve Library")
+        st.write("Manage the target temperature curves used for visual goal-tracking on graphs.")
+        
+        with st.expander("🗑️ Library Management (Delete/Purge)", expanded=False):
+            st.warning("Action is permanent. Purging will remove curves from all graphs.")
+            
+            try:
+                lib_df = client.query(f"SELECT DISTINCT CurveID FROM `{PROJECT_ID}.{DATASET_ID}.reference_curves`").to_dataframe()
+                if not lib_df.empty:
+                    to_delete = st.selectbox("Select Curve to Remove", sorted(lib_df['CurveID'].tolist()), key="delete_curve_picker")
+                    if st.button(f"🗑️ Delete {to_delete}", type="secondary", key="delete_single_curve_btn"):
+                        client.query(f"DELETE FROM `{PROJECT_ID}.{DATASET_ID}.reference_curves` WHERE CurveID='{to_delete}'").result()
+                        st.success(f"Removed {to_delete} from library.")
+                        st.cache_data.clear()
+                        time.sleep(0.5)
+                        st.rerun()
+                else:
+                    st.info("No curves available to delete.")
+            except Exception:
+                st.info("Reference table is empty or not yet initialized.")
+
+            st.divider()
+
+            st.error("Danger: This wipes the entire reference database.")
+            confirm_purge = st.checkbox("I confirm I want to DELETE ALL curves in the library.", key="confirm_purge_check")
+            if st.button("🧨 PURGE ENTIRE LIBRARY", type="primary", disabled=not confirm_purge, key="nuclear_purge_btn"):
+                try:
+                    client.query(f"TRUNCATE TABLE `{PROJECT_ID}.{DATASET_ID}.reference_curves`").result()
+                    st.success("Library has been completely purged.")
+                    st.cache_data.clear()
+                    time.sleep(1)
+                    st.rerun()
+                except Exception as e:
+                    st.error(f"Purge failed: {e}")
+
+        st.divider()
+
+        st.write("### 📤 Upload New Curves")
+        st.caption("Expected Format: CSV files (e.g., `2527-TP1.csv`). Data should start on Row 3. Col 1: Day, Col 2: Temp.")
+        
+        u_files = st.file_uploader(
+            "Select CSV Files", 
+            type="csv", 
+            accept_multiple_files=True, 
+            key="ref_uploader_v6" 
+        )
+        
+        if u_files:
+            if st.button("💾 Commit Files to BigQuery", key="commit_ref_btn_final", use_container_width=True):
+                progress_bar = st.progress(0)
+                table_ref = f"{PROJECT_ID}.{DATASET_ID}.reference_curves"
+        
+                for idx, f in enumerate(u_files):
+                    try:
+                        curve_id = f.name.replace(".csv", "")
+                        
+                        f.seek(0)
+                        try:
+                            ref_df = pd.read_csv(f, skiprows=2, names=['Day', 'Temp'], encoding='utf-8')
+                        except UnicodeDecodeError:
+                            f.seek(0)
+                            ref_df = pd.read_csv(f, skiprows=2, names=['Day', 'Temp'], encoding='latin-1')
+        
+                        ref_df['Day'] = pd.to_numeric(ref_df['Day'], errors='coerce')
+                        ref_df['Temp'] = pd.to_numeric(ref_df['Temp'], errors='coerce')
+                        ref_df = ref_df.dropna(subset=['Day', 'Temp'])
+                        
+                        if ref_df.empty:
+                            st.error(f"❌ {f.name} contained no valid numeric data.")
+                            continue
+        
+                        ref_df['CurveID'] = curve_id
+        
+                        client.query(f"DELETE FROM `{table_ref}` WHERE CurveID='{curve_id}'").result()
+                        
+                        job_config = bigquery.LoadJobConfig(
+                            schema=[
+                                bigquery.SchemaField("Day", "INTEGER"),
+                                bigquery.SchemaField("Temp", "FLOAT"),
+                                bigquery.SchemaField("CurveID", "STRING"),
+                            ],
+                            write_disposition="WRITE_APPEND"
+                        )
+                        
+                        client.load_table_from_dataframe(ref_df, table_ref, job_config=job_config).result()
+                        st.toast(f"Success: {curve_id}", icon="✅")
+                                    
+                    except Exception as e:
+                        st.error(f"❌ Error processing {f.name}: {e}")
+                    
+                    progress_bar.progress((idx + 1) / len(u_files))
+                
+                st.success("Library Processing Complete.")
+                st.cache_data.clear()
+                time.sleep(1)
+                st.rerun()
+
+        st.divider()
+        st.write("### 📂 Current Library Inventory")
+        try:
+            inventory_df = client.query(
+                f"SELECT CurveID, COUNT(*) as Data_Points, MIN(Day) as Start_Day, MAX(Day) as End_Day "
+                f"FROM `{PROJECT_ID}.{DATASET_ID}.reference_curves` "
+                f"GROUP BY CurveID ORDER BY CurveID"
+            ).to_dataframe()
+            
+            if not inventory_df.empty:
+                st.dataframe(inventory_df, use_container_width=True, hide_index=True)
+            else:
+                st.info("The library table is currently empty.")
+        except Exception:
+            st.warning("⚠️ Reference table (`reference_curves`) not found in BigQuery.")
