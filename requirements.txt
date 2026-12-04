@@ -20,3 +20,4 @@ db-dtypes
 matplotlib
 streamlit-image-coordinates
 Pillow
+openpyxl
