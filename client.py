@@ -115,14 +115,16 @@ def render_interactive_timeline(df, job_num, bq_client):
 
     st.divider()
     
-    # FETCH MAP COORDINATES ONCE
+    # FETCH MAP COORDINATES ONCE (match root job prefix, ignoring spaces/case)
     try:
         map_query = f"""
             SELECT Project, Location, Map_X, Map_Y, Image_Name 
             FROM `{PROJECT_ID}.{DATASET_ID}.TempPipeLoc` 
-            WHERE CAST(Project AS STRING) = '{job_num}'
+            WHERE UPPER(TRIM(CAST(Project AS STRING))) LIKE '{str(job_num).strip().upper()}%'
         """
         df_all_locs = bq_client.query(map_query).to_dataframe()
+        if not df_all_locs.empty:
+            df_all_locs['Location_Clean'] = df_all_locs['Location'].astype(str).str.strip().str.upper()
     except Exception as e:
         df_all_locs = pd.DataFrame()
         st.error(f"⚠️ Map Registry Error: {e}")
@@ -135,23 +137,26 @@ def render_interactive_timeline(df, job_num, bq_client):
 
     for loc in sorted(unique_locations):
         loc_data = filtered_df[filtered_df['Location'] == loc]
-        if loc_data.empty: continue
-            
-        # Check if this specific location has map coordinates
-        has_map = False
-        if not df_all_locs.empty and 'Location' in df_all_locs.columns:
-            has_map = str(loc) in df_all_locs['Location'].astype(str).values
-            
+        if loc_data.empty:
+            continue
+
+        loc_clean = str(loc).strip().upper()
+        matched_map_df = pd.DataFrame()
+        if not df_all_locs.empty and 'Location_Clean' in df_all_locs.columns:
+            matched_map_df = df_all_locs[df_all_locs['Location_Clean'] == loc_clean]
+
+        has_map = not matched_map_df.empty
+
         if has_map and st.session_state.get('global_show_map', True):
             # Split layout: Chart on left, Map on right
             col_chart, col_map = st.columns([3, 1])
             with col_chart:
                 fig = build_high_speed_graph(
-                    client=bq_client,  
-                    df=loc_data, 
+                    client=bq_client,
+                    df=loc_data,
                     title=f"Thermal Trends: {loc}",
-                    start_view=start_date, 
-                    end_view=end_date, 
+                    start_view=start_date,
+                    end_view=end_date,
                     active_refs=active_refs,
                     unit_mode=unit_mode,
                     unit_label=unit_label,
@@ -162,24 +167,27 @@ def render_interactive_timeline(df, job_num, bq_client):
                     st.plotly_chart(fig, use_container_width=True)
 
             with col_map:
+                # Use the exact Project & Location strings from TempPipeLoc so build_cropped_site_map matches cleanly
+                map_proj = str(matched_map_df['Project'].iloc[0])
+                map_loc = str(matched_map_df['Location'].iloc[0])
                 site_map_fig = build_cropped_site_map(
-                    project_id=job_num, 
-                    location_name=loc, 
-                    df_map=df_all_locs,
+                    project_id=map_proj,
+                    location_name=map_loc,
+                    df_map=matched_map_df,
                     as_built_dir="as_builts"
                 )
                 if site_map_fig:
                     st.plotly_chart(site_map_fig, use_container_width=True)
                 else:
-                    st.info(f"🗺️ Map image for {job_num} not found in the as_builts folder.")
+                    st.info(f"🗺️ Map image for {map_proj} ({map_loc}) not found in the as_builts folder.")
         else:
             # Full width layout if no map data exists for this hole
             fig = build_high_speed_graph(
-                client=bq_client,  
-                df=loc_data, 
+                client=bq_client,
+                df=loc_data,
                 title=f"Thermal Trends: {loc}",
-                start_view=start_date, 
-                end_view=end_date, 
+                start_view=start_date,
+                end_view=end_date,
                 active_refs=active_refs,
                 unit_mode=unit_mode,
                 unit_label=unit_label,
@@ -190,7 +198,6 @@ def render_interactive_timeline(df, job_num, bq_client):
                 st.plotly_chart(fig, use_container_width=True)
 
         st.markdown("---")
-
 # ===============================================================
 # 4. MAIN APP EXECUTION
 # ===============================================================
